@@ -12,6 +12,8 @@ AUTO_MODE=1
 PUSH_MODE=0
 PULL_MODE=0
 QUIET=0
+PARALLEL=0
+PARALLEL_JOBS=8
 
 # Counters
 TOTAL_REPOS=0
@@ -75,6 +77,7 @@ Flags:
   -q, --quiet       Reduce verbosity (suppress info messages)
   -v, --verbose     Increase verbosity (debug mode)
   -d, --dry-run     Show what would be done without executing
+  -P, --parallel [N] Run operations in parallel (default: 8 jobs)
   -h, --help        Show this help message
 
 Examples:
@@ -82,6 +85,8 @@ Examples:
   ./pullscript.sh /path/to/scan --push       # Push all repos
   ./pullscript.sh /path/to/scan --auto       # Explicit auto mode
   ./pullscript.sh /path/to/scan --dry-run    # Show what would happen
+  ./pullscript.sh /path/to/scan --parallel   # Pull all repos in parallel
+  ./pullscript.sh /path/to/scan -P 4         # Parallel with 4 jobs
 
 EOF
 }
@@ -150,43 +155,31 @@ do_push() {
 }
 
 # Process a single repository
+# In parallel mode, writes buffered output to a tmp file and signals
+# success/failure via exit code; the parent reads and prints it atomically.
 process_repo() {
     local dir="$1"
     local repo_name="$dir"
 
     log_verbose "Processing repository: $repo_name"
 
-    # Change to repository directory
-    cd "$dir" || {
-        log_error "Failed to change to directory: $dir"
-        return 1
-    }
-
-    # Check if this is actually a git repository
     if ! is_git_repo "$dir"; then
         log_verbose "Skipping non-git directory: $dir"
-        cd - >/dev/null
         return 0
     fi
 
-    # Get repository info
-    local remote_url
-    local current_branch
+    local remote_url current_branch
     remote_url=$(get_remote_url "$dir")
     current_branch=$(get_current_branch "$dir")
 
     log_verbose "Repo: $repo_name | Branch: $current_branch | Remote: $remote_url"
 
-    # Determine operation based on mode
     local operation=""
-    local should_run=0
 
     if [[ $PUSH_MODE -eq 1 ]]; then
         operation="push"
-        should_run=1
     elif [[ $PULL_MODE -eq 1 ]]; then
         operation="pull"
-        should_run=1
     elif [[ $AUTO_MODE -eq 1 ]]; then
         if is_dirty "$dir"; then
             operation="push"
@@ -195,56 +188,163 @@ process_repo() {
             operation="pull"
             log_verbose "Repository is clean, will pull"
         fi
-        should_run=1
     fi
 
-    if [[ $should_run -eq 0 ]]; then
-        cd - >/dev/null
-        return 0
-    fi
-
-    # Execute operation
     log_info "${BLUE}[$repo_name]${NC} Performing $operation on branch $current_branch"
 
     if [[ $operation == "push" ]]; then
         if do_push "$dir" "$current_branch"; then
             log_success "[$repo_name] Pushed to $remote_url"
-            ((SUCCESS_COUNT++))
+            return 0
         else
             log_error "[$repo_name] Push failed"
-            ((FAILURE_COUNT++))
+            return 1
         fi
     else
         if do_pull "$dir" "$current_branch"; then
             log_success "[$repo_name] Pulled from $remote_url"
-            ((SUCCESS_COUNT++))
+            return 0
         else
             log_error "[$repo_name] Pull failed"
-            ((FAILURE_COUNT++))
+            return 1
         fi
     fi
-
-    cd - >/dev/null
-    return 0
 }
 
-# Find and process all git repositories
-find_and_process_repos() {
-    local base_path="$1"
+# ── Parallel helpers ─────────────────────────────────────────────────────────
 
+# Temp dir for buffered output and result files (one file per repo job)
+PARALLEL_TMPDIR=""
+
+setup_parallel_tmpdir() {
+    PARALLEL_TMPDIR=$(mktemp -d)
+    trap 'rm -rf "$PARALLEL_TMPDIR"' EXIT
+}
+
+# Run process_repo in a subshell, buffer all stdout/stderr to a tmp file,
+# then write a result marker. The parent tail-reads finished jobs in order.
+run_parallel_job() {
+    local dir="$1"
+    local job_id="$2"
+    local out_file="$PARALLEL_TMPDIR/job_${job_id}.out"
+    local done_file="$PARALLEL_TMPDIR/job_${job_id}.done"
+
+    (
+        # Redirect all output inside process_repo to the buffer file
+        {
+            process_repo "$dir"
+            echo $? > "${done_file}.rc"
+        } > "$out_file" 2>&1
+        touch "$done_file"   # signal completion
+    ) &
+}
+
+# Wait for all background jobs, print their buffered output in arrival order,
+# accumulate counters. Returns 1 if any job failed.
+collect_parallel_jobs() {
+    local total="$1"
+    local any_failed=0
+
+    for (( i=0; i<total; i++ )); do
+        local done_file="$PARALLEL_TMPDIR/job_${i}.done"
+        local out_file="$PARALLEL_TMPDIR/job_${i}.out"
+        local rc_file="$PARALLEL_TMPDIR/job_${i}.done.rc"
+
+        # Spin until this job signals completion
+        while [[ ! -f "$done_file" ]]; do
+            sleep 0.05
+        done
+
+        # Print buffered output atomically
+        if [[ $QUIET -eq 0 ]] && [[ -s "$out_file" ]]; then
+            cat "$out_file"
+        fi
+
+        # Read exit code
+        local rc=0
+        [[ -f "$rc_file" ]] && rc=$(cat "$rc_file")
+
+        if [[ $rc -eq 0 ]]; then
+            (( SUCCESS_COUNT++ )) || true
+        else
+            (( FAILURE_COUNT++ )) || true
+            any_failed=1
+        fi
+    done
+
+    wait   # reap any remaining background processes
+    return $any_failed
+}
+
+# ── Sequential find-and-process ──────────────────────────────────────────────
+
+find_and_process_repos_sequential() {
+    local base_path="$1"
     log_verbose "Scanning for git repositories in: $base_path"
 
-    # Use find to locate all .git directories
     while IFS= read -r git_dir; do
-        # git_dir will be like "/path/to/repo/.git"
-        # We want the parent directory
         local repo_dir="${git_dir%/.git}"
-
         if [[ -d "$repo_dir" ]]; then
-            ((TOTAL_REPOS++))
-            process_repo "$repo_dir"
+            (( TOTAL_REPOS++ ))
+            if process_repo "$repo_dir"; then
+                (( SUCCESS_COUNT++ )) || true
+            else
+                (( FAILURE_COUNT++ )) || true
+            fi
         fi
     done < <(find "$base_path" -type d -name ".git" 2>/dev/null)
+}
+
+# ── Parallel find-and-process ────────────────────────────────────────────────
+
+find_and_process_repos_parallel() {
+    local base_path="$1"
+    log_verbose "Scanning for git repositories in: $base_path (parallel, max ${PARALLEL_JOBS} jobs)"
+
+    setup_parallel_tmpdir
+
+    # Collect all repo paths first
+    local repos=()
+    while IFS= read -r git_dir; do
+        local repo_dir="${git_dir%/.git}"
+        [[ -d "$repo_dir" ]] && repos+=("$repo_dir")
+    done < <(find "$base_path" -type d -name ".git" 2>/dev/null)
+
+    TOTAL_REPOS=${#repos[@]}
+    local total=$TOTAL_REPOS
+    local job_id=0
+    local active=0
+
+    for repo_dir in "${repos[@]}"; do
+        run_parallel_job "$repo_dir" "$job_id"
+        (( job_id++ ))
+        (( active++ ))
+
+        # Throttle: if we've hit the job cap, wait for the oldest to finish
+        # before launching the next one
+        if (( active >= PARALLEL_JOBS )); then
+            local oldest=$(( job_id - active ))
+            local oldest_done="$PARALLEL_TMPDIR/job_${oldest}.done"
+            while [[ ! -f "$oldest_done" ]]; do
+                sleep 0.05
+            done
+            (( active-- ))
+        fi
+    done
+
+    # Collect all results (in submission order for readable output)
+    collect_parallel_jobs "$total" || true
+}
+
+# ── Dispatcher ───────────────────────────────────────────────────────────────
+
+find_and_process_repos() {
+    local base_path="$1"
+    if [[ $PARALLEL -eq 1 ]]; then
+        find_and_process_repos_parallel "$base_path"
+    else
+        find_and_process_repos_sequential "$base_path"
+    fi
 }
 
 # Parse command line arguments
@@ -277,6 +377,15 @@ parse_args() {
                 DRY_RUN=1
                 shift
                 ;;
+            -P|--parallel)
+                PARALLEL=1
+                # Optional numeric argument for job count
+                if [[ -n "${2:-}" ]] && [[ "$2" =~ ^[0-9]+$ ]]; then
+                    PARALLEL_JOBS="$2"
+                    shift
+                fi
+                shift
+                ;;
             -h|--help)
                 show_help
                 exit 0
@@ -287,8 +396,7 @@ parse_args() {
                 exit 1
                 ;;
             *)
-                # Positional argument - the path to scan
-                if [[ -z "$SCAN_PATH" ]]; then
+                if [[ -z "${SCAN_PATH:-}" ]]; then
                     SCAN_PATH="$1"
                 fi
                 shift
@@ -299,7 +407,7 @@ parse_args() {
 
 # Validate the scan path
 validate_path() {
-    if [[ -z "$SCAN_PATH" ]]; then
+    if [[ -z "${SCAN_PATH:-}" ]]; then
         log_error "No path specified"
         show_help
         exit 1
@@ -316,10 +424,8 @@ main() {
     parse_args "$@"
     validate_path
 
-    # Convert to absolute path
     SCAN_PATH=$(cd "$SCAN_PATH" && pwd)
 
-    # Print startup message
     if [[ $QUIET -eq 0 ]]; then
         echo "========================================"
         echo "       PullScript - Git Manager       "
@@ -331,15 +437,14 @@ main() {
 
         echo "Mode: $mode_desc"
         echo "Path: $SCAN_PATH"
-        [[ $DRY_RUN -eq 1 ]] && echo "Dry-run: enabled"
+        [[ $DRY_RUN -eq 1 ]]  && echo "Dry-run: enabled"
+        [[ $PARALLEL -eq 1 ]] && echo "Parallel: enabled (${PARALLEL_JOBS} jobs)"
         echo "========================================"
         echo ""
     fi
 
-    # Process repositories
     find_and_process_repos "$SCAN_PATH"
 
-    # Print summary
     if [[ $QUIET -eq 0 ]]; then
         echo ""
         echo "========================================"
@@ -353,7 +458,6 @@ main() {
 
     log_verbose "Processing complete"
 
-    # Exit with error if any failures
     if [[ $FAILURE_COUNT -gt 0 ]]; then
         exit 1
     fi
@@ -361,5 +465,4 @@ main() {
     exit 0
 }
 
-# Run main function
 main "$@"
