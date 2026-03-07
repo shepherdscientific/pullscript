@@ -14,11 +14,14 @@ PULL_MODE=0
 QUIET=0
 PARALLEL=0
 PARALLEL_JOBS=8
+STATUS_MODE=0
 
 # Counters
 TOTAL_REPOS=0
 SUCCESS_COUNT=0
 FAILURE_COUNT=0
+DIRTY_COUNT=0
+CLEAN_COUNT=0
 
 # Colors for output
 RED='\033[0;31m'
@@ -74,6 +77,7 @@ Arguments:
 Flags:
   -p, --push        Push instead of pull (default: auto mode)
   -a, --auto        Push if dirty, pull if clean (default)
+  -s, --status      Show status of all repos without performing any operation
   -q, --quiet       Reduce verbosity (suppress info messages)
   -v, --verbose     Increase verbosity (debug mode)
   -d, --dry-run     Show what would be done without executing
@@ -84,6 +88,7 @@ Examples:
   ./pullscript.sh /path/to/scan              # Auto mode (default)
   ./pullscript.sh /path/to/scan --push       # Push all repos
   ./pullscript.sh /path/to/scan --auto       # Explicit auto mode
+  ./pullscript.sh /path/to/scan --status     # Show status of all repos
   ./pullscript.sh /path/to/scan --dry-run    # Show what would happen
   ./pullscript.sh /path/to/scan --parallel   # Pull all repos in parallel
   ./pullscript.sh /path/to/scan -P 4         # Parallel with 4 jobs
@@ -116,7 +121,64 @@ get_remote_url() {
     git -C "$dir" remote get-url origin 2>/dev/null || echo "unknown"
 }
 
-# Perform git pull
+# Get ahead/behind counts relative to tracking branch
+get_ahead_behind() {
+    local dir="$1"
+    local branch="$2"
+    # Fetch silently so counts are current; ignore errors (no network etc.)
+    git -C "$dir" fetch --quiet 2>/dev/null || true
+    git -C "$dir" rev-list --left-right --count \
+        "${branch}...origin/${branch}" 2>/dev/null || echo "0	0"
+}
+
+# Show status of a single repo (no git operations)
+do_status() {
+    local dir="$1"
+    local branch="$2"
+
+    local porcelain dirty_files ahead behind
+    porcelain=$(git -C "$dir" status --porcelain 2>/dev/null)
+
+    local ahead_behind
+    ahead_behind=$(get_ahead_behind "$dir" "$branch")
+    ahead=$(echo "$ahead_behind" | cut -f1)
+    behind=$(echo "$ahead_behind" | cut -f2)
+
+    # Build status line
+    local state_label
+    if [[ -n "$porcelain" ]]; then
+        state_label="${RED}dirty${NC}"
+    else
+        state_label="${GREEN}clean${NC}"
+    fi
+
+    local sync_label=""
+    if [[ "$ahead" -gt 0 && "$behind" -gt 0 ]]; then
+        sync_label=" ${YELLOW}↑${ahead} ↓${behind} (diverged)${NC}"
+    elif [[ "$ahead" -gt 0 ]]; then
+        sync_label=" ${YELLOW}↑${ahead} ahead${NC}"
+    elif [[ "$behind" -gt 0 ]]; then
+        sync_label=" ${BLUE}↓${behind} behind${NC}"
+    else
+        sync_label=" ${GREEN}up to date${NC}"
+    fi
+
+    log_info "${BLUE}[$dir]${NC}  branch: ${BOLD}${branch}${NC}  state: ${state_label}${sync_label}"
+
+    # Print dirty file list in verbose mode
+    if [[ $VERBOSE -gt 0 ]] && [[ -n "$porcelain" ]]; then
+        while IFS= read -r line; do
+            log_verbose "  $line"
+        done <<< "$porcelain"
+    fi
+
+    if [[ -n "$porcelain" ]]; then
+        return 1   # signal dirty so caller can count it
+    fi
+    return 0
+}
+
+
 do_pull() {
     local dir="$1"
     local branch="$2"
@@ -173,6 +235,16 @@ process_repo() {
     current_branch=$(get_current_branch "$dir")
 
     log_verbose "Repo: $repo_name | Branch: $current_branch | Remote: $remote_url"
+
+    # Status-only mode — no git operations
+    if [[ $STATUS_MODE -eq 1 ]]; then
+        if do_status "$dir" "$current_branch"; then
+            (( CLEAN_COUNT++ )) || true
+        else
+            (( DIRTY_COUNT++ )) || true
+        fi
+        return 0
+    fi
 
     local operation=""
 
@@ -351,6 +423,13 @@ find_and_process_repos() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            -s|--status)
+                STATUS_MODE=1
+                AUTO_MODE=0
+                PUSH_MODE=0
+                PULL_MODE=0
+                shift
+                ;;
             -p|--push)
                 PUSH_MODE=1
                 AUTO_MODE=0
@@ -432,8 +511,9 @@ main() {
         echo "========================================"
 
         local mode_desc="auto"
-        [[ $PUSH_MODE -eq 1 ]] && mode_desc="push"
-        [[ $PULL_MODE -eq 1 ]] && mode_desc="pull"
+        [[ $PUSH_MODE -eq 1 ]]   && mode_desc="push"
+        [[ $PULL_MODE -eq 1 ]]   && mode_desc="pull"
+        [[ $STATUS_MODE -eq 1 ]] && mode_desc="status"
 
         echo "Mode: $mode_desc"
         echo "Path: $SCAN_PATH"
@@ -451,8 +531,13 @@ main() {
         echo "           Summary Report               "
         echo "========================================"
         echo "Total repositories: $TOTAL_REPOS"
-        echo -e "Successful: ${GREEN}$SUCCESS_COUNT${NC}"
-        echo -e "Failed: ${RED}$FAILURE_COUNT${NC}"
+        if [[ $STATUS_MODE -eq 1 ]]; then
+            echo -e "Clean:  ${GREEN}$CLEAN_COUNT${NC}"
+            echo -e "Dirty:  ${RED}$DIRTY_COUNT${NC}"
+        else
+            echo -e "Successful: ${GREEN}$SUCCESS_COUNT${NC}"
+            echo -e "Failed: ${RED}$FAILURE_COUNT${NC}"
+        fi
         echo "========================================"
     fi
 
