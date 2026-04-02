@@ -125,8 +125,6 @@ get_remote_url() {
 get_ahead_behind() {
     local dir="$1"
     local branch="$2"
-    # Fetch silently so counts are current; ignore errors (no network etc.)
-    git -C "$dir" fetch --quiet 2>/dev/null || true
     git -C "$dir" rev-list --left-right --count \
         "${branch}...origin/${branch}" 2>/dev/null || echo "0	0"
 }
